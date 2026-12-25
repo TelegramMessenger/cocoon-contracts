@@ -1,5 +1,5 @@
 import { toNano, fromNano, Address, Dictionary, BitString } from '@ton/core';
-import { CocoonRoot, CocoonRootConfig, createProxyInfoValue } from '../wrappers/CocoonRoot';
+import { CocoonRoot, CocoonRootConfig, createProxyInfoValue, upgradeCocoonRootConfig, COCOON_ROOT_STRUCT_VERSION } from '../wrappers/CocoonRoot';
 import { CocoonWorker } from '../wrappers/CocoonWorker';
 import { CocoonClient } from '../wrappers/CocoonClient';
 import { CocoonProxy } from '../wrappers/CocoonProxy';
@@ -15,6 +15,22 @@ async function unBase64OrHexHash(s:String, ui:UIProvider) {
     }
 
     return base64Decoded;
+}
+
+/*
+ * The contracts compiled from this repository work only with the struct version COCOON_ROOT_STRUCT_VERSION.
+ * New code on top of the data of an older root would not be able to read it (and then the code can not be
+ * changed anymore), so the code can be sent separately only to a root, which already has the current struct version.
+ * updateAllParams changes code and data at once
+ */
+async function assertCurrentStructVersion(provider:NetworkProvider, ui:UIProvider, rootAddress:Address) {
+    const cocoonRoot = provider.open(CocoonRoot.createFromAddress(rootAddress));
+
+    const conf = await cocoonRoot.getAllParams();
+    assert (!!conf, "not deployed", ui);
+    assert (conf!.params.struct_version == COCOON_ROOT_STRUCT_VERSION,
+            "root has struct version " + conf!.params.struct_version + ", new code needs " + COCOON_ROOT_STRUCT_VERSION +
+            ": use updateAllParams to update code and data together", ui);
 }
 
 const addProxyType = async(provider:NetworkProvider, ui:UIProvider, rootAddress:Address) => {
@@ -117,6 +133,8 @@ const updateProxyInfo = async(provider:NetworkProvider, ui:UIProvider, rootAddre
 const updateRootCode = async(provider:NetworkProvider, ui:UIProvider, rootAddress:Address) => {
     const isTestnet = provider.network() !== 'mainnet';
 
+    await assertCurrentStructVersion(provider, ui, rootAddress);
+
     const rootCode = await compile('CocoonRoot');
 
     const cocoonRoot = provider.open(CocoonRoot.createFromAddress(rootAddress));
@@ -166,6 +184,8 @@ const reset = async(provider:NetworkProvider, ui:UIProvider, rootAddress:Address
 
 const updateContracts = async(provider:NetworkProvider, ui:UIProvider, rootAddress:Address) => {
     const isTestnet = provider.network() !== 'mainnet';
+
+    await assertCurrentStructVersion(provider, ui, rootAddress);
 
     const workerCode = await compile('CocoonWorker');
     const clientCode = await compile('CocoonClient');
@@ -219,6 +239,7 @@ const getAllParams = async(provider:NetworkProvider, ui:UIProvider, rootAddress:
     }
     console.log("]");
     console.log("version=" + conf.version);
+    console.log("weak_version=" + conf.weak_version);
     console.log("params_struct_version=" + conf.params.struct_version);
     console.log("params_version=" + conf.params.params_version);
     console.log("unique_id=" + conf.params.unique_id);
@@ -241,6 +262,12 @@ const getAllParams = async(provider:NetworkProvider, ui:UIProvider, rootAddress:
     console.log("key_manager_public_key=" + conf.key_manager_public_key.toString(16));
     console.log("key_manager_image_hash=" + conf.key_manager_image_hash.toString(16));
     console.log("key_manager_network_addr=" + conf.key_manager_net_addr.addr);
+    console.log("signed_public_keys=[");
+    for (const [k, v] of conf.signed_public_keys) {
+      console.log("    " + k.toString(16) + " " + v.type + " " + v.expire_at);
+    }
+    console.log("]");
+    console.log("verified_keys=" + conf.verified_keys.toBoc().toString('hex'));
     if (conf.params.proxy_sc_code) {
       console.log("proxy_sc_code=" + conf.params.proxy_sc_code.hash().toString('hex'));
     }
@@ -263,13 +290,37 @@ const updateAllParams = async(provider:NetworkProvider, ui:UIProvider, rootAddre
       return;
     }
 
-    assert (conf.params.struct_version >= 0 && conf.params.struct_version <= 4, "unknown struct version " + conf.params.struct_version, ui);
+    assert (conf.params.struct_version >= 0 && conf.params.struct_version <= COCOON_ROOT_STRUCT_VERSION, "unknown struct version " + conf.params.struct_version, ui);
 
-    conf.params.struct_version = 4;
+    let val : string = "";
+
+    if (conf.params.struct_version < COCOON_ROOT_STRUCT_VERSION) {
+      /*
+       * The old root accepts a message signed by the key manager again and again. The new one remembers signed keys.
+       * All stored public keys are remembered during the upgrade. The keys, which are already removed from the root,
+       * have to be listed here, otherwise the old messages can add them one more time
+       */
+      const removedPublicKeys : bigint[] = [];
+      val = await ui.input("public keys removed during the last 24 hours (hex or base64, separated by spaces), empty if none: ");
+      for (const k of val.split(/[\s,]+/)) {
+        if (k != "") {
+          const buffer = await unBase64OrHexHash(k, ui);
+          removedPublicKeys.push(BigInt('0x' + buffer.toString('hex')));
+        }
+      }
+
+      console.log("upgrading struct version " + conf.params.struct_version + " -> " + COCOON_ROOT_STRUCT_VERSION);
+      conf = upgradeCocoonRootConfig(conf, Math.floor(Date.now() / 1000), removedPublicKeys);
+      console.log("signed_public_keys=[");
+      for (const [k, v] of conf.signed_public_keys) {
+        console.log("    " + k.toString(16) + " " + v.type + " " + v.expire_at);
+      }
+      console.log("]");
+    }
+
     conf.params.params_version += 1;
     conf.version += 1;
 
-    let val : string = "";
     val = await ui.input("new pricePerToken, empty to leave current value " + conf.params.price_per_token + ": ");
     if (val != "" && val != " ") {
       conf.params.price_per_token = BigInt(parseInt(val));

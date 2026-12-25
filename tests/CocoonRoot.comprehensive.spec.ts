@@ -1,6 +1,6 @@
 import { Blockchain, SandboxContract, TreasuryContract } from '@ton/sandbox';
 import { Cell, toNano, Dictionary } from '@ton/core';
-import { CocoonRoot, CocoonRootConfig, ProxyInfo } from '../wrappers/CocoonRoot';
+import { CocoonRoot, CocoonRootConfig, ProxyInfo, createEmptyVerifiedKeys } from '../wrappers/CocoonRoot';
 import '@ton/test-utils';
 import { compile } from '@ton/blueprint';
 import { createDefaultParams, createTestHash, TestConstants, createProxyInfo } from './helpers/fixtures';
@@ -37,6 +37,7 @@ describe('CocoonRoot - Comprehensive', () => {
             worker_hashes: Dictionary.empty(),
             model_hashes: Dictionary.empty(),
             version: 1,
+            weak_version: 0,
             params: {
                 ...createDefaultParams(),
                 proxy_sc_code: proxyCode,
@@ -48,7 +49,9 @@ describe('CocoonRoot - Comprehensive', () => {
             key_manager_image_hash: BigInt(9),
             key_manager_net_addr: {
               "addr" : "localhost:14000"
-            }
+            },
+            signed_public_keys: Dictionary.empty(),
+            verified_keys: createEmptyVerifiedKeys()
         };
 
         cocoonRoot = blockchain.openContract(CocoonRoot.createFromConfig(config, code));
@@ -455,6 +458,7 @@ describe('CocoonRoot - Comprehensive', () => {
                 worker_hashes: Dictionary.empty(),
                 model_hashes: Dictionary.empty(),
                 version: 2,
+                weak_version: 0,
                 params: {
                     ...createDefaultParams(),
                     unique_id: 54321,
@@ -467,7 +471,9 @@ describe('CocoonRoot - Comprehensive', () => {
                 key_manager_image_hash: BigInt(19),
                 key_manager_net_addr: {
                   "addr" : "localhost:14000"
-                }
+                },
+                signed_public_keys: Dictionary.empty(),
+                verified_keys: createEmptyVerifiedKeys()
             };
 
             const result = await cocoonRoot.sendUpgradeFull(deployer.getSender(), newConfig, newCode);

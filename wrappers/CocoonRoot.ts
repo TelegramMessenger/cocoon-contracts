@@ -50,6 +50,15 @@ export function createPublicKeyInfoValue() {
     };
 }
 
+/*
+ * Struct version of the params cell is the version of the data layout of the whole root contract:
+ *   4: key manager cell (public keys, key manager public key, image hash and address)
+ *   5: + cell with verified proxy, worker and key manager keys
+ *   6: + signed public keys in the key manager cell, + weak version
+ * Contracts in contracts/ work only with COCOON_ROOT_STRUCT_VERSION
+ */
+export const COCOON_ROOT_STRUCT_VERSION = 6;
+
 export type CocoonParams = {
   struct_version: number;
   params_version: number;
@@ -105,7 +114,7 @@ export function cocoonParamsToCell(params: CocoonParams): Cell {
               .storeMaybeRef(params.worker_sc_code)
               .storeMaybeRef(params.client_sc_code)
               .endCell();
-    } else if (params.struct_version == 3 || params.struct_version == 4) {
+    } else if (params.struct_version >= 3 && params.struct_version <= COCOON_ROOT_STRUCT_VERSION) {
       return beginCell()
               .storeUint(params.struct_version, 8)
               .storeUint(params.params_version, 32)
@@ -137,13 +146,83 @@ export type CocoonRootConfig = {
   last_proxy_seqno: number;
   worker_hashes: Dictionary<bigint, BitString>;
   model_hashes: Dictionary<bigint, BitString>;
+  // changed by every update that clients, proxies and workers must know before they work with each other
   version: number;
+  // changed by the other updates (now: public keys). It only tells that the data must be read again. Struct version 6+
+  weak_version: number;
   params: CocoonParams;
   public_keys: Dictionary<bigint, PublicKeyInfo>;
   key_manager_public_key: bigint;
   key_manager_image_hash: bigint;
   key_manager_net_addr: ProxyInfo;
+  // public keys added with messages signed by the key manager, as they were signed. Struct version 6+
+  signed_public_keys: Dictionary<bigint, PublicKeyInfo>;
+  // three dictionaries: verified proxy, worker and key manager keys. The root only stores this cell. Struct version 5+
+  verified_keys: Cell;
 };
+
+export function createPublicKeysDict(): Dictionary<bigint, PublicKeyInfo> {
+    return Dictionary.empty(Dictionary.Keys.BigUint(256), createPublicKeyInfoValue());
+}
+
+export function createEmptyVerifiedKeys(): Cell {
+    return beginCell().storeUint(0, 3).endCell();
+}
+
+// the key manager signs a public key for this time (KeyManagerRunner::key_ttl())
+export const SIGNED_PUBLIC_KEY_TTL = 86400;
+// for the difference between the clock of the key manager and the clock of the one who upgrades the root
+export const SIGNED_PUBLIC_KEY_TTL_MARGIN = 3600;
+
+/*
+ * Converts config of a root contract with an older struct version to the current one, for root_upgrade_full.
+ * Returns config with the current struct version as is.
+ *
+ * Before struct version 6 the root did not remember the keys signed by the key manager, so a signed message could be
+ * sent again and again until it is too old. To stop this for the messages sent before the upgrade, all stored keys
+ * go to signed_public_keys. The owner could have changed the end time of a stored key, so the end time is taken with
+ * a reserve: the key manager never signs a key for more than SIGNED_PUBLIC_KEY_TTL seconds.
+ *
+ * removedPublicKeys: keys removed by the owner during the last SIGNED_PUBLIC_KEY_TTL seconds. The root does not
+ * store them, but the messages, which add them, are not too old yet.
+ *
+ * Weak version starts from 0. The caller has to increase version: this is what makes the runners read the new data.
+ */
+export function upgradeCocoonRootConfig(config: CocoonRootConfig, now: number, removedPublicKeys: bigint[] = []): CocoonRootConfig {
+    const structVersion = config.params.struct_version;
+    if (structVersion > COCOON_ROOT_STRUCT_VERSION) {
+        throw new Error("unknown struct version " + structVersion);
+    }
+    if (structVersion == COCOON_ROOT_STRUCT_VERSION) {
+        if (removedPublicKeys.length > 0) {
+            throw new Error("root with struct version " + structVersion + " remembers signed public keys itself");
+        }
+        return config;
+    }
+
+    const expireAt = now + SIGNED_PUBLIC_KEY_TTL + SIGNED_PUBLIC_KEY_TTL_MARGIN;
+
+    const publicKeys = createPublicKeysDict();
+    const signedPublicKeys = createPublicKeysDict();
+    for (const key of removedPublicKeys) {
+        signedPublicKeys.set(key, { type: 0, expire_at: expireAt });
+    }
+    if (structVersion >= 4) {
+        for (const [key, info] of config.public_keys) {
+            publicKeys.set(key, info);
+            signedPublicKeys.set(key, { type: info.type, expire_at: Math.max(info.expire_at, expireAt) });
+        }
+    }
+
+    return {
+        ...config,
+        weak_version: 0,
+        params: { ...config.params, struct_version: COCOON_ROOT_STRUCT_VERSION },
+        public_keys: publicKeys,
+        signed_public_keys: signedPublicKeys,
+        verified_keys: structVersion >= 5 ? config.verified_keys : createEmptyVerifiedKeys(),
+    };
+}
 
 
 export function cocoonRootConfigToCell(config: CocoonRootConfig): Cell {
@@ -170,14 +249,24 @@ export function cocoonRootConfigToCell(config: CocoonRootConfig): Cell {
                .storeUint(config.key_manager_public_key, 256)
                .storeUint(config.key_manager_image_hash, 256);
         createProxyInfoValue().serialize(config.key_manager_net_addr, builder);
+        if (config.params.struct_version >= 6) {
+            builder.storeDict(config.signed_public_keys);
+        }
         const keyManagerCell = builder.endCell();
-        return beginCell()
+        const rootBuilder = beginCell()
                .storeAddress(config.owner_address)
-               .storeUint(config.version, 32)
+               .storeUint(config.version, 32);
+        if (config.params.struct_version >= 6) {
+            rootBuilder.storeUint(config.weak_version, 32);
+        }
+        rootBuilder
                .storeRef(data)
                .storeRef(paramsCell)
-               .storeRef(keyManagerCell)
-               .endCell();
+               .storeRef(keyManagerCell);
+        if (config.params.struct_version >= 5) {
+            rootBuilder.storeRef(config.verified_keys);
+        }
+        return rootBuilder.endCell();
     }
 }
 
@@ -635,7 +724,11 @@ export class CocoonRoot implements Contract {
         const clientScCode = pcs.loadRef();
         pcs.endParse();
 
-        let publicKeys : Dictionary<bigint, PublicKeyInfo> = Dictionary.empty(null, null);
+        const weakVersion = structVersion >= 6 ? cs.loadUint(32) : 0;
+
+        let publicKeys = createPublicKeysDict();
+        let signedPublicKeys = createPublicKeysDict();
+        let verifiedKeys = createEmptyVerifiedKeys();
         let keyManagerPublicKey = BigInt(0);
         let keyManagerImageHash = BigInt(0);
         let keyManagerNetAddr : ProxyInfo = {
@@ -649,6 +742,14 @@ export class CocoonRoot implements Contract {
           keyManagerPublicKey = pkcs.loadUintBig(256);
           keyManagerImageHash = pkcs.loadUintBig(256);
           keyManagerNetAddr = createProxyInfoValue().parse(pkcs);
+          if (structVersion >= 6) {
+            signedPublicKeys = pkcs.loadDict<bigint, PublicKeyInfo>(Dictionary.Keys.BigUint(256), createPublicKeyInfoValue());
+          }
+          pkcs.endParse();
+        }
+
+        if (structVersion >= 5) {
+          verifiedKeys = cs.loadRef();
         }
 
         cs.endParse();
@@ -681,11 +782,14 @@ export class CocoonRoot implements Contract {
           worker_hashes: workerHashes,
           model_hashes: modelHashes,
           version: version,
+          weak_version: weakVersion,
           params: params,
           public_keys: publicKeys,
           key_manager_public_key: keyManagerPublicKey,
           key_manager_image_hash: keyManagerImageHash,
-          key_manager_net_addr: keyManagerNetAddr
+          key_manager_net_addr: keyManagerNetAddr,
+          signed_public_keys: signedPublicKeys,
+          verified_keys: verifiedKeys
         };
 
         return conf;

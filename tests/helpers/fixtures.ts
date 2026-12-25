@@ -31,7 +31,7 @@ export class TestKeyPairs {
  */
 export function createDefaultParams(overrides?: Partial<CocoonParams>): CocoonParams {
     return {
-        struct_version: 4,
+        struct_version: 6,
         params_version: 1,
         unique_id: 12345,
         is_test: true,
@@ -53,7 +53,7 @@ export function createDefaultParams(overrides?: Partial<CocoonParams>): CocoonPa
 }
 export function createAltParams(overrides?: Partial<CocoonParams>): CocoonParams {
     return {
-        struct_version: 4,
+        struct_version: 6,
         params_version: 1,
         unique_id: 54321,
         is_test: false,

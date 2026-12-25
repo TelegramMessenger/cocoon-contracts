@@ -2,14 +2,31 @@
 #include "utils.fc";
 #include "opcodes.fc";
 
-(slice, cell, cell, int, cell, cell, int, cell, cell) load_data() inline {
+;; deletes all keys with expire_at < now()
+cell delete_expired_public_keys(cell dict) inline_ref {
+  int key = -1;
+  do {
+    (key, slice cs, int found) = dict.udict_get_next?(256, key);
+    if (found) {
+      cs~load_uint(8); ;; key_type;
+      int expire_at = cs~load_uint(32);
+      if (expire_at < now()) {
+        dict~udict_delete?(256, key);
+      }
+    }
+  } until (~ found);
+  return dict;
+}
+
+(slice, cell, cell, int, cell, cell, int, int, cell, cell, cell) load_data() inline {
   return unpack_cocoon_root_data(get_data().begin_parse());
 }
 
 () save_data(slice owner_address, cell proxy_hashes, cell registered_proxies, int last_proxy_seqno, cell worker_hashes,
-             cell model_hashes, int version, cell params, cell public_keys_manager_data) impure inline {
+             cell model_hashes, int version, int weak_version, cell params, cell public_keys_manager_data,
+             cell verified_keys_data) impure inline {
   set_data(pack_cocoon_root_data(owner_address, proxy_hashes, registered_proxies, last_proxy_seqno, worker_hashes, model_hashes, version,
-                                 params, public_keys_manager_data));
+                                 weak_version, params, public_keys_manager_data, verified_keys_data));
 }
 
 () recv_internal(int my_balance, int msg_value, cell in_msg_full, slice in_msg_body) impure {
@@ -36,7 +53,7 @@
   int query_id = in_msg_body~load_uint(64);
 
   (slice owner_address, cell proxy_hashes, cell registered_proxies, int last_proxy_seqno, cell worker_hashes,
-   cell model_hashes, int version, cell params, cell public_keys_manager_data) = load_data();
+   cell model_hashes, int version, int weak_version, cell params, cell public_keys_manager_data, cell verified_keys_data) = load_data();
 
   if (op != op::root_add_public_key_signed) {
     throw_unless(error::expected_message_from_owner, equal_slices_bits(sender_address, owner_address));
@@ -129,8 +146,8 @@
 
   } elseif (op == op::root_add_public_key_signed) {
 
-    (cell public_keys_dict, int public_keys_manager_public_key, int public_keys_manager_image_hash, slice public_keys_manager_net_addr) =
-        unpack_cocoon_public_keys_manager_data(public_keys_manager_data);
+    (cell public_keys_dict, int public_keys_manager_public_key, int public_keys_manager_image_hash, slice public_keys_manager_net_addr,
+     cell signed_public_keys_dict) = unpack_cocoon_public_keys_manager_data(public_keys_manager_data);
 
     [slice payload, slice send_excesses_to_parsed] = signed_message_unpack_and_check_signature(in_msg_body, op, query_id, public_keys_manager_public_key);
 
@@ -143,29 +160,29 @@
 
     throw_if(error::old_message, expire_at < now());
 
-    public_keys_dict~udict_set(256, public_key, payload);
-    int key = -1;
-    do {
-      (key, slice cs, int found) = public_keys_dict.udict_get_next?(256, key);
-      if (found) {
-        cs~load_uint(8); ;; key_type;
-        int valid_until = cs~load_uint(32);
-        if (valid_until < now()) {
-          public_keys_dict~udict_delete?(256, key);
-        }
-      }
-    } until (~ found);
+    public_keys_dict = delete_expired_public_keys(public_keys_dict);
+    signed_public_keys_dict = delete_expired_public_keys(signed_public_keys_dict);
 
-    version += 1;
+    ;; a signed message is accepted only once. Its key stays in signed_public_keys_dict until the message
+    ;; is too old, whatever happens to the key in public_keys_dict
+    (_, int already_added) = signed_public_keys_dict.udict_get?(256, public_key);
+    throw_if(error::old_message, already_added);
+
+    signed_public_keys_dict~udict_set(256, public_key, payload);
+    public_keys_dict~udict_set(256, public_key, payload);
+
+    ;; the key manager adds a key every hour. Nobody has to wait for the others to read the new list of keys,
+    ;; so version is not changed
+    weak_version += 1;
     send_excesses_to = send_excesses_to_parsed;
 
     public_keys_manager_data = pack_cocoon_public_keys_manager_data(public_keys_dict, public_keys_manager_public_key, 
-                                  public_keys_manager_image_hash, public_keys_manager_net_addr);
+                                  public_keys_manager_image_hash, public_keys_manager_net_addr, signed_public_keys_dict);
 
   } elseif (op == op::root_add_public_key) {
 
-    (cell public_keys_dict, int public_keys_manager_public_key, int public_keys_manager_image_hash, slice public_keys_manager_net_addr) =
-        unpack_cocoon_public_keys_manager_data(public_keys_manager_data);
+    (cell public_keys_dict, int public_keys_manager_public_key, int public_keys_manager_image_hash, slice public_keys_manager_net_addr,
+     cell signed_public_keys_dict) = unpack_cocoon_public_keys_manager_data(public_keys_manager_data);
 
     int public_key = in_msg_body~load_uint(256);
     slice pd = in_msg_body;
@@ -175,23 +192,16 @@
 
     throw_if(error::old_message, expire_at < now());
 
-    public_keys_dict~udict_set(256, public_key, in_msg_body);
-    int key = -1;
-    do {
-      (key, slice cs, int found) = public_keys_dict.udict_get_next?(256, key);
-      if (found) {
-        cs~load_uint(8); ;; key_type;
-        int valid_until = cs~load_uint(32);
-        if (valid_until < now()) {
-          public_keys_dict~udict_delete?(256, key);
-        }
-      }
-    } until (~ found);
+    public_keys_dict = delete_expired_public_keys(public_keys_dict);
+    signed_public_keys_dict = delete_expired_public_keys(signed_public_keys_dict);
 
-    version += 1;
+    ;; owner changes only the list of valid keys: signed_public_keys_dict remembers what the key manager signed
+    public_keys_dict~udict_set(256, public_key, in_msg_body);
+
+    weak_version += 1;
 
     public_keys_manager_data = pack_cocoon_public_keys_manager_data(public_keys_dict, public_keys_manager_public_key, 
-                                     public_keys_manager_image_hash, public_keys_manager_net_addr);
+                                     public_keys_manager_image_hash, public_keys_manager_net_addr, signed_public_keys_dict);
 
   } elseif (op == op::root_change_price) {
 
@@ -300,8 +310,8 @@
 
   } elseif (op == op::root_change_key_manager) {
 
-    (cell public_keys_dict, int public_keys_manager_public_key, int public_keys_manager_image_hash, slice public_keys_manager_net_addr) =
-        unpack_cocoon_public_keys_manager_data(public_keys_manager_data);
+    (cell public_keys_dict, int public_keys_manager_public_key, int public_keys_manager_image_hash, slice public_keys_manager_net_addr,
+     cell signed_public_keys_dict) = unpack_cocoon_public_keys_manager_data(public_keys_manager_data);
 
     int new_public_keys_manager_public_key = in_msg_body~load_uint(256);
     int new_public_keys_manager_image_hash = in_msg_body~load_uint(256);
@@ -313,8 +323,10 @@
     public_keys_manager_image_hash = new_public_keys_manager_image_hash;
     public_keys_manager_net_addr = new_public_keys_manager_net_addr;
 
+    ;; signed_public_keys_dict is kept: if an old key manager key is set again, the messages
+    ;; signed with it must not be accepted one more time
     public_keys_manager_data = pack_cocoon_public_keys_manager_data(public_keys_dict, public_keys_manager_public_key, 
-                                   public_keys_manager_image_hash, public_keys_manager_net_addr);
+                                   public_keys_manager_image_hash, public_keys_manager_net_addr, signed_public_keys_dict);
 
   } else {
     throw (error::unknown_op);
@@ -323,14 +335,14 @@
   forward_excesses(send_excesses_to, query_id);
 
   save_data(owner_address, proxy_hashes, registered_proxies, last_proxy_seqno, worker_hashes,
-                               model_hashes, version, params, public_keys_manager_data);
+                               model_hashes, version, weak_version, params, public_keys_manager_data, verified_keys_data);
 
   return ();
 }
 
 (int, int, int, int, int, int, int, int, int, slice) get_cocoon_data() method_id {
   (slice owner_address, cell proxy_hashes, cell registered_proxies, int last_proxy_seqno, cell worker_hashes,
-    cell model_hashes, int version, cell params, cell public_keys_manager_data) = load_data();
+    cell model_hashes, int version, int weak_version, cell params, cell public_keys_manager_data, cell verified_keys_data) = load_data();
   (int params_version, int unique_id, int is_test, int price_per_token,
    int worker_fee_per_token, int prompt_tokens_price_multiplier, int cached_tokens_price_multiplier,
    int completion_tokens_price_multiplier, int reasoning_tokens_price_multiplier,
@@ -342,43 +354,43 @@
 
 int proxy_hash_is_valid(int hash) method_id {
   (slice owner_address, cell proxy_hashes, cell registered_proxies, int last_proxy_seqno, cell worker_hashes,
-    cell model_hashes, int version, cell params, cell public_keys_manager_data) = load_data();
+    cell model_hashes, int version, int weak_version, cell params, cell public_keys_manager_data, cell verified_keys_data) = load_data();
   (slice value, int is_found) = proxy_hashes.udict_get?(256, hash);
   return is_found;
 }
 
 int worker_hash_is_valid(int hash) method_id {
   (slice owner_address, cell proxy_hashes, cell registered_proxies, int last_proxy_seqno, cell worker_hashes,
-    cell model_hashes, int version, cell params, cell public_keys_manager_data) = load_data();
+    cell model_hashes, int version, int weak_version, cell params, cell public_keys_manager_data, cell verified_keys_data) = load_data();
   (slice value, int is_found) = worker_hashes.udict_get?(256, hash);
   return is_found;
 }
 
 int model_hash_is_valid(int hash) method_id {
   (slice owner_address, cell proxy_hashes, cell registered_proxies, int last_proxy_seqno, cell worker_hashes,
-    cell model_hashes, int version, cell params, cell public_keys_manager_data) = load_data();
+    cell model_hashes, int version, int weak_version, cell params, cell public_keys_manager_data, cell verified_keys_data) = load_data();
   (slice value, int is_found) = model_hashes.udict_get?(256, hash);
   return is_found;
 }
 
 int last_proxy_seqno() method_id {
   (slice owner_address, cell proxy_hashes, cell registered_proxies, int last_proxy_seqno, cell worker_hashes,
-    cell model_hashes, int version, cell params, cell public_keys_manager_data) = load_data();
+    cell model_hashes, int version, int weak_version, cell params, cell public_keys_manager_data, cell verified_keys_data) = load_data();
   return last_proxy_seqno;
 }
 
 int public_key_is_valid(int hash) method_id {
   (slice owner_address, cell proxy_hashes, cell registered_proxies, int last_proxy_seqno, cell worker_hashes,
-    cell model_hashes, int version, cell params, cell public_keys_manager_data) = load_data();
-  (cell public_keys_dict, int public_keys_manager_public_key, int public_keys_manager_image_hash, slice public_keys_manager_net_addr) =
-      unpack_cocoon_public_keys_manager_data(public_keys_manager_data);
+    cell model_hashes, int version, int weak_version, cell params, cell public_keys_manager_data, cell verified_keys_data) = load_data();
+  (cell public_keys_dict, int public_keys_manager_public_key, int public_keys_manager_image_hash, slice public_keys_manager_net_addr,
+   cell signed_public_keys_dict) = unpack_cocoon_public_keys_manager_data(public_keys_manager_data);
   (slice value, int is_found) = public_keys_dict.udict_get?(256, hash);
   return is_found;
 }
 
 (int, int, int, int, int, int, int, int, int, int, int, int, int, int) get_cur_params() method_id {
   (slice owner_address, cell proxy_hashes, cell registered_proxies, int last_proxy_seqno, cell worker_hashes,
-    cell model_hashes, int version, cell params, cell public_keys_manager_data) = load_data();
+    cell model_hashes, int version, int weak_version, cell params, cell public_keys_manager_data, cell verified_keys_data) = load_data();
   (int params_version, int unique_id, int is_test, int price_per_token,
    int worker_fee_per_token, int prompt_tokens_price_multiplier, int cached_tokens_price_multiplier,
    int completion_tokens_price_multiplier, int reasoning_tokens_price_multiplier,

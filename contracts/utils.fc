@@ -117,7 +117,7 @@ cell pack_cocoon_params(int params_version, int unique_id, int is_test, int pric
                                int min_proxy_stake, int min_client_stake,
                                cell proxy_sc_code, cell worker_sc_code, cell client_sc_code) {
   return begin_cell()
-    .store_uint(4, 8) ;; struct version
+    .store_uint(6, 8) ;; struct version
     .store_uint(params_version, 32)
     .store_uint(unique_id, 32)
     .store_uint(is_test, 1)
@@ -140,7 +140,7 @@ cell pack_cocoon_params(int params_version, int unique_id, int is_test, int pric
 (int, int, int, int, int, int, int, int, int, int, int, int, int, cell, cell, cell) unpack_cocoon_params(cell data) {
   slice cs = data.begin_parse();
   int version = cs~load_uint(8);
-  throw_unless(error::stored_data_damaged, version == 4);
+  throw_unless(error::stored_data_damaged, version == 6);
 
   return (
     cs~load_uint(32),    ;; params_version
@@ -179,28 +179,39 @@ cell repack_cocoon_params_without_code(cell data) {
 ;; ======  ROOT  =======
 
 
+;; public_keys_dict:        public key -> key type (8 bits), expire at (32 bits). The list of valid keys
+;; signed_public_keys_dict: public key -> key type (8 bits), expire at (32 bits). The keys added with a message signed by
+;;                          the key manager, exactly as they were signed. Such a message is accepted only once: it is
+;;                          refused while its key is in this dictionary, and it is too old after that
 cell pack_cocoon_public_keys_manager_data(cell public_keys_dict, int public_keys_manager_public_key, int public_keys_manager_image_hash, 
-                                          slice public_keys_manager_net_addr) {
+                                          slice public_keys_manager_net_addr, cell signed_public_keys_dict) {
   return begin_cell()
            .store_dict(public_keys_dict)
            .store_uint(public_keys_manager_public_key, 256)
            .store_uint(public_keys_manager_image_hash, 256)
            .store_cocoon_net_addr(public_keys_manager_net_addr)
+           .store_dict(signed_public_keys_dict)
            .end_cell();
 }
 
-(cell, int, int, slice) unpack_cocoon_public_keys_manager_data(cell data) {
+(cell, int, int, slice, cell) unpack_cocoon_public_keys_manager_data(cell data) {
   slice cs = data.begin_parse();
   return (
     cs~load_dict(),
     cs~load_uint(256),
     cs~load_uint(256),
-    cs~load_cocoon_net_addr()
+    cs~load_cocoon_net_addr(),
+    cs~load_dict()
   );
 }
 
+;; version:      changed by every update that clients, proxies and workers must know before they work with each other:
+;;               a proxy does not serve a client that knows a higher version
+;; weak_version: changed by the updates that do not need this (now: the list of public keys). It only tells that
+;;               the data of the root contract has changed and must be read again
 cell pack_cocoon_root_data(slice owner_address, cell proxy_hashes, cell registered_proxies, int last_proxy_seqno, cell worker_hashes,
-                           cell model_hashes, int version, cell params, cell public_keys_manager_data) inline {
+                           cell model_hashes, int version, int weak_version, cell params, cell public_keys_manager_data,
+                           cell verified_keys_data) inline {
 
   cell data = begin_cell()
            .store_dict(proxy_hashes)
@@ -213,13 +224,15 @@ cell pack_cocoon_root_data(slice owner_address, cell proxy_hashes, cell register
   return begin_cell()
            .store_slice(owner_address)
            .store_uint(version, 32)
+           .store_uint(weak_version, 32)
            .store_ref(data)
            .store_ref(params)
            .store_ref(public_keys_manager_data)
+           .store_ref(verified_keys_data)
            .end_cell();
 }
 
-(slice, cell, cell, int, cell, cell, int, cell, cell) unpack_cocoon_root_data(slice ds) {
+(slice, cell, cell, int, cell, cell, int, int, cell, cell, cell) unpack_cocoon_root_data(slice ds) {
   slice data = ds~load_ref().begin_parse();
   return (
     ds~load_msg_addr(),    ;; owner_address
@@ -229,8 +242,10 @@ cell pack_cocoon_root_data(slice owner_address, cell proxy_hashes, cell register
     data~load_dict(),      ;; worker_hashes
     data~load_dict(),      ;; model_hashes
     ds~load_uint(32),      ;; version
+    ds~load_uint(32),      ;; weak_version
     ds~load_ref(),         ;; params
-    ds~load_ref()          ;; public_keys_manager_data
+    ds~load_ref(),         ;; public_keys_manager_data
+    ds~load_ref()          ;; verified_keys_data: verified proxy, worker and key manager keys, the root only stores it
   );
 }
 
