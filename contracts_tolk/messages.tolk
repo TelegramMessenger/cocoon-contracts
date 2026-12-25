@@ -293,6 +293,10 @@ struct (0xefd711e1) GrantRefundPayload {
 
 // === Helper Functions ===
 
+// `dest` comes from the sender of the message and is not covered by any signature.
+// It can be an address in a workchain that does not exist.
+// SEND_MODE_IGNORE_ERRORS: such a message is skipped and the excesses stay on the contract;
+// without it the whole action phase fails, together with the payments created before this call.
 @inline
 fun sendExcesses(dest: address, queryId: int) {
     createMessage({
@@ -302,7 +306,7 @@ fun sendExcesses(dest: address, queryId: int) {
         body: ReturnExcessesBack {
             queryId: queryId
         }
-    }).send(SEND_MODE_CARRY_ALL_BALANCE);
+    }).send(SEND_MODE_CARRY_ALL_BALANCE | SEND_MODE_IGNORE_ERRORS);
 }
 
 @inline

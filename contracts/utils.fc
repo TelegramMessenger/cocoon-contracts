@@ -47,11 +47,15 @@ builder create_msg_ref(int flags, slice to_address, int value) inline {
             .store_uint(1, 1);
 }
 
+;; send_excesses_to comes from the sender of the message and is not covered by any signature.
+;; It can be addr_none, addr_extern or an address in a workchain that does not exist.
+;; SEND_MODE_IGNORE_ERRORS: such a message is skipped and the excesses stay on the contract;
+;; without it the whole action phase fails, together with the payments created before this call.
 () forward_excesses(slice send_excesses_to, int query_id) impure {
   builder msg = create_msg(NON_BOUNCEABLE, send_excesses_to, 0)
         .store_uint(op::excesses, 32) ;; op
         .store_uint(query_id, 64); ;; query_id
-  send_raw_message(msg.end_cell(), SEND_MODE_CARRY_ALL_BALANCE);
+  send_raw_message(msg.end_cell(), SEND_MODE_CARRY_ALL_BALANCE | SEND_MODE_IGNORE_ERRORS);
   return ();
 }
 
