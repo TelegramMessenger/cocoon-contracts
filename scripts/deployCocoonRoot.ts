@@ -1,10 +1,27 @@
 import { toNano, Dictionary } from '@ton/core';
-import { CocoonRoot, CocoonParams, CocoonRootConfig } from '../wrappers/CocoonRoot';
+import {
+    COCOON_ROOT_STRUCT_VERSION,
+    CocoonRoot,
+    CocoonParams,
+    CocoonRootConfig,
+    createEmptyVerifiedKeys,
+    createPublicKeysDict,
+} from '../wrappers/CocoonRoot';
 import { CocoonWorker } from '../wrappers/CocoonWorker';
 import { CocoonClient } from '../wrappers/CocoonClient';
 import { CocoonProxy } from '../wrappers/CocoonProxy';
-import { compile, NetworkProvider } from '@ton/blueprint';
-import {promptUrl, promptUserFriendlyAddress} from "../wrappers/ui-utils";
+import { compile, NetworkProvider, UIProvider } from '@ton/blueprint';
+import { assert, promptUserFriendlyAddress } from '../wrappers/ui-utils';
+
+async function unBase64OrHexHash(s: string, ui: UIProvider) {
+    const base64Decoded = Buffer.from(s, 'base64');
+    if (base64Decoded.length != 32) {
+        const hexDecoded = Buffer.from(s, 'hex');
+        assert(hexDecoded.length == 32, 'hash has to be 32 bytes long', ui);
+        return hexDecoded;
+    }
+    return base64Decoded;
+}
 
 export async function run(provider: NetworkProvider) {
     const isTestnet = provider.network() !== 'mainnet';
@@ -25,8 +42,14 @@ export async function run(provider: NetworkProvider) {
     const minProxyStake : bigint = toNano(1.0);
     const minClientStake : bigint = toNano(1.0);
 
+    const keyManagerPublicKey = await unBase64OrHexHash(
+        await ui.input('Enter the key manager public key (hex or base64):'), ui);
+    const keyManagerImageHash = await unBase64OrHexHash(
+        await ui.input('Enter the key manager image hash (hex or base64):'), ui);
+    const keyManagerNetAddr = await ui.input('Enter the key manager network address (host:port):');
+
     const params : CocoonParams = {
-      struct_version: 3,
+      struct_version: COCOON_ROOT_STRUCT_VERSION,
       params_version: 0,
       unique_id: uniqueId,
       is_test: isTest,
@@ -53,7 +76,14 @@ export async function run(provider: NetworkProvider) {
       worker_hashes: Dictionary.empty(null, null),
       model_hashes: Dictionary.empty(null, null),
       version: 0,
-      params: params
+      weak_version: 0,
+      params: params,
+      public_keys: createPublicKeysDict(),
+      key_manager_public_key: BigInt('0x' + keyManagerPublicKey.toString('hex')),
+      key_manager_image_hash: BigInt('0x' + keyManagerImageHash.toString('hex')),
+      key_manager_net_addr: { addr: keyManagerNetAddr },
+      signed_public_keys: createPublicKeysDict(),
+      verified_keys: createEmptyVerifiedKeys()
     };
 
     const cocoonRoot = provider.open(CocoonRoot.createFromConfig(conf, await compile('CocoonRoot')));
